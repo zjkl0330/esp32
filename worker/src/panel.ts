@@ -17,7 +17,7 @@
 //   · 深浅色靠 prefers-color-scheme 切变量，不提供手动开关（少一个状态就少一处不一致）
 //   · 所有图形自己画 SVG，不引外链（*.vercel.app 一类在这台机器上直接裂图）
 
-export function adminPage(): string {
+export function adminPage(currentUser = 'admin'): string {
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -148,6 +148,7 @@ button.mini.danger:hover{border-color:var(--err)}
 .key .sec.revealed{color:var(--tx)}
 .key .hosts{font-size:10px;color:var(--tx3);margin-top:4px}
 .key .ops{display:flex;gap:6px;margin-top:6px}
+.node .ops{display:flex;gap:6px;margin-top:8px}
 .keyadd{border:1px dashed var(--line);border-radius:10px;padding:11px;margin-top:11px}
 .keyadd .ka-hd{font-size:11px;color:var(--tx3);margin-bottom:8px}
 .keyadd .ka-row{display:flex;gap:6px;margin-bottom:6px;flex-wrap:wrap}
@@ -234,7 +235,7 @@ footer{margin-top:16px;color:var(--tx3);font-size:11px;display:flex;
   justify-content:space-between;flex-wrap:wrap;gap:8px}
 </style>
 </head>
-<body>
+<body data-user="${escHtml(currentUser)}">
 <div class="wrap">
 
 <header>
@@ -331,10 +332,10 @@ footer{margin-top:16px;color:var(--tx3);font-size:11px;display:flex;
 <section class="card" id="secCard">
   <div class="card-hd">
     <h2>面板设置</h2>
-    <span class="hint">改完密码要用新密码重新登录</span>
+    <span class="hint">用户名和密码都在这里改，改完当前浏览器保持登录</span>
   </div>
   <div class="keybar">
-    <button id="pwBtn" class="mini">修改面板密码</button>
+    <button id="acctBtn" class="mini">修改账号</button>
   </div>
 </section>
 
@@ -599,12 +600,27 @@ function renderTech(d){
       '没有设备记录。</div>';
   } else {
     el('nodes').innerHTML = nodes.map(function(n){
-      var state = n.online
-        ? '<i class="tag ok">在线</i>'
-        : '<i class="tag err">离线 ' + fmtDur(n.silentFor) + '</i>';
+      var state = !n.online
+        ? '<i class="tag err">离线 ' + fmtDur(n.silentFor) + '</i>'
+        : (n.state === 'pending'
+            ? '<i class="tag warn">待批准</i>'
+            : '<i class="tag ok">在线</i>');
       var chips = (n.tools || []).map(function(t){
         return '<span class="chip hi">' + esc(t) + '</span>';
       }).join('') || '<span class="chip">未上报工具表</span>';
+      // 待批准的设备只能看不能派活；批准后才进调度池子。
+      // 撤销接入只是把 nodeId 从准入名单里删掉，设备记录仍在，方便再批回来。
+      var ops = n.state === 'pending'
+        ? '<div class="ops">' +
+            '<button class="mini" data-approve="' + esc(n.nodeId) + '">批准接入</button>' +
+            '<button class="mini ghost" data-drop="' + esc(n.nodeId) + '">忽略</button>' +
+          '</div>'
+        : '<div class="ops">' +
+            // 重连只有一个用处：让设备重新握一次手。换网、路由器重播号拿了新 IP、
+            // 或者怀疑某台 WS 已经半死但心跳还在时，点它比跑过去拔电快。
+            (n.online ? '<button class="mini ghost" data-kick="' + esc(n.nodeId) + '">重连</button>' : '') +
+            '<button class="mini danger" data-revoke="' + esc(n.nodeId) + '">撤销接入</button>' +
+          '</div>';
       return '<div class="node">' +
         '<div class="node-top">' +
           '<span class="dot ' + (n.online ? 'on' : 'off') + '"></span>' +
@@ -619,9 +635,14 @@ function renderTech(d){
           '<span>已运行 <b>' + fmtDur(n.uptime) + '</b></span>' +
           '<span>干活 <b>' + n.totalCalls + '</b> 次</span>' +
           (n.ip ? '<span>内网 <b>' + esc(n.ip) + '</b></span>' : '') +
+          (n.pubIp
+            ? '<span title="' + esc((n.geo ? n.geo + ' · ' : '') + '最后一次连接时的出口地址') + '">公网 <b>' +
+              esc(n.pubIp) + '</b>' + (n.asOrg ? '（' + esc(n.asOrg) + '）' : '') + '</span>'
+            : '<span title="设备下次心跳或重连后由边缘节点补上">公网 <b>—</b></span>') +
         '</div>' +
         spark(n.heapSeries, 'var(--accent)') +
         '<div class="chips">' + chips + '</div>' +
+        ops +
       '</div>';
     }).join('');
   }
@@ -664,12 +685,19 @@ function renderFw(d){
     return;
   }
   el('fws').innerHTML = nodes.map(function(n){
-    var canOta = (n.tools || []).indexOf('fw_info') >= 0;
+    // 待批准的设备不在调度池里，OTA 也不会推给它，这里别写成「可远程升级」
+    var canOta = n.state !== 'pending' && (n.tools || []).indexOf('fw_info') >= 0;
+    var tag = n.state === 'pending'
+      ? '<i class="n">待批准</i>'
+      : '<i class="' + (n.online ? 'y' : 'n') + '">' + (n.online ? '在线' : '离线') + '</i>';
+    var ability = n.state === 'pending'
+      ? '批准后才参与调度'
+      : (canOta ? '可远程升级' : '只能插线刷');
     return '<div class="li">' +
-      '<i class="' + (n.online ? 'y' : 'n') + '">' + (n.online ? '在线' : '离线') + '</i>' +
+      tag +
       '<span>' + esc(n.nodeId) + ' · ' + esc(n.model || '未知型号') +
       ' · 固件 <b>' + esc(n.fw || '?') + '</b> · ' +
-      (canOta ? '可远程升级' : '只能插线刷') + '</span>' +
+      ability + '</span>' +
       '</div>';
   }).join('');
 }
@@ -827,6 +855,51 @@ el('actNet').addEventListener('click', function(){
   });
 });
 
+/* ── 节点准入：批准 / 撤销 / 忽略 */
+el('nodes').addEventListener('click', function(e){
+  var t = e.target && e.target.closest ? e.target.closest('button') : null;
+  if (!t) return;
+  var ap = t.getAttribute('data-approve');
+  var rv = t.getAttribute('data-revoke');
+  var dr = t.getAttribute('data-drop');
+  var kk = t.getAttribute('data-kick');
+  var id = ap || rv || dr || kk;
+  if (!id) return;
+  if (kk) {
+    toast('正在让「' + id + '」重连…');
+    fetch('/admin/api/reconnect', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ nodeId: id })
+    })
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        toast(d && d.ok ? '已断开，设备约 15 秒后自己连回来' : '重连指令没送到：' + ((d && d.error) || '未知原因'));
+      })
+      .catch(function(){ toast('请求失败'); });
+    return;
+  }
+  var action = ap ? 'approve' : rv ? 'revoke' : 'drop';
+  var ask = action === 'approve'
+    ? '批准「' + id + '」接入？批准后它才会开始接活。'
+    : action === 'revoke'
+      ? '撤销「' + id + '」？它下次心跳起就不再被调度（设备本身不受影响，可以再批回来）。'
+      : '忽略「' + id + '」？只删这条记录，它下次上线会重新出现在待批准里。';
+  if (!confirm(ask)) return;
+  var url = action === 'drop'
+    ? '/admin/api/nodes/' + encodeURIComponent(id)
+    : '/admin/api/nodes/' + encodeURIComponent(id) + '/' + action;
+  fetch(url, { method: action === 'drop' ? 'DELETE' : 'POST' })
+    .then(function(r){ return r.json(); })
+    .then(function(d){
+      toast(d && d.ok
+        ? (action === 'approve' ? '已批准「' + id + '」' : action === 'revoke' ? '已撤销「' + id + '」' : '已忽略')
+        : '操作失败');
+      pull();
+    })
+    .catch(function(){ toast('操作失败'); });
+});
+
 /* ── 接出密钥：显示 / 复制 / 吊销 / 新增 */
 el('keyReveal').addEventListener('click', function(){
   T.reveal = !T.reveal;
@@ -900,24 +973,41 @@ function closeAdd(){
 el('keyAddBtn').addEventListener('click', openAdd);
 el('kaCancel').addEventListener('click', closeAdd);
 
-el('pwBtn').addEventListener('click', function(){
-  var old = prompt('当前面板密码');
+/* ── 面板账号：用户名 + 密码（用户名以前只能靠改 Secret，现在也能在这里改） */
+el('acctBtn').addEventListener('click', function(){
+  var curUser = document.body.getAttribute('data-user') || 'admin';
+  var old = prompt('当前密码（用来验证身份）');
   if (old === null) return;
-  var n1 = prompt('新密码（至少 8 位）');
+  if (!old) { toast('先输入当前密码'); return; }
+  var u = prompt('用户名（3–32 位，字母或数字开头，可用 . _ -）', curUser);
+  if (u === null) return;
+  u = (u || '').trim();
+  var n1 = prompt('新密码（至少 8 位，留空表示不改密码）', '');
   if (n1 === null) return;
-  if (n1.length < 8) { toast('新密码至少 8 位'); return; }
-  var n2 = prompt('再输一次新密码');
-  if (n2 !== n1) { toast('两次输入不一致'); return; }
-  fetch('/admin/api/password', {
+  n1 = n1 || '';
+  if (n1) {
+    if (n1.length < 8) { toast('新密码至少 8 位'); return; }
+    var n2 = prompt('再输一次新密码');
+    if (n2 !== n1) { toast('两次输入不一致'); return; }
+  }
+  if (!u) { toast('用户名不能为空'); return; }
+  if (u === curUser && !n1) { toast('用户名和密码都没有变化'); return; }
+  fetch('/admin/api/account', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ old: old, new: n1 })
+    body: JSON.stringify({ old: old, user: u, pass: n1 })
   })
     .then(function(r){ return r.json().then(function(d){ return { s: r.status, d: d }; }); })
     .then(function(o){
-      if (o.d && o.d.ok) { alert('密码已修改，请用新密码重新登录'); location.href = '/admin'; }
+      if (o.d && o.d.ok) {
+        var nu = o.d.user || u;
+        document.body.setAttribute('data-user', nu);
+        alert('已保存，用户名「' + nu + '」' + (n1 ? '，密码已更新' : '，密码未改') +
+              '。当前浏览器保持登录，其他设备需要用新凭证重新登录。');
+      }
       else if (o.d && o.d.error === 'bad_old') toast('当前密码不对');
       else if (o.d && o.d.error === 'weak') toast('新密码太短（至少 8 位）');
+      else if (o.d && o.d.error === 'bad_user') toast('用户名不合规：' + (o.d.hint || '3–32 位'));
       else toast('修改失败：' + ((o.d && o.d.error) || o.s));
     })
     .catch(function(){ toast('请求失败'); });
@@ -971,13 +1061,16 @@ function escHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-export function loginPage(hint?: string, user?: string): string {
+export function loginPage(hint?: string): string {
   // 口令走 POST body，绝不进 URL —— 进了 URL 就会留在 CF 边缘日志、
   // 浏览器历史和密码管理器里。提交后 Worker 换成一个 HMAC 派生的会话 Cookie。
+  //
+  // 用户名刻意不预填：登录页对任何未认证的访问者都是公开的，把管理员用户名
+  // 直接写进 value 等于向所有扫到这个域名的人泄漏一半凭据，也让人误以为
+  // 那一栏已经填好了可以直接提交。宁可多敲两次。
   const err = hint
     ? `<div class="err">${escHtml(hint)}</div>`
     : '';
-  const uname = escHtml(user || '');
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1015,8 +1108,8 @@ button{width:100%;font:inherit;font-weight:500;padding:10px;border-radius:8px;bo
   <h1>住宅出口</h1>
   <p>需要面板账号。口令通过 <code>ADMIN_TOKEN</code> 注入，不写在代码里。</p>
   ${err}
-  <input name="user" type="text" placeholder="用户名" value="${uname}" autocomplete="username">
-  <input name="token" type="password" placeholder="口令" autofocus autocomplete="current-password">
+  <input name="user" type="text" placeholder="用户名" autofocus autocomplete="username" autocapitalize="off" spellcheck="false">
+  <input name="token" type="password" placeholder="口令" autocomplete="current-password">
   <button type="submit">进入</button>
 </form>
 </body>

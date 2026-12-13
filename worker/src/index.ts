@@ -1,6 +1,7 @@
 import { Relay } from './Relay';
 import { Manager, MANAGER_SINGLETON } from './Manager';
 import { adminPage, loginPage, setupPage } from './panel';
+import { cachePlanFor, prepareStore, readCache } from './cache';
 import {
   checkTarget,
   deriveSession,
@@ -40,9 +41,10 @@ const USAGE = [
   '',
   '  给其他项目调（各自独立的 key，各自独立配额）',
   '    GET  /api/fetch?url=<目标>    抓一个网页，直接返回原始内容',
-  '    POST /api/fetch               {url, method, headers, body, maxBytes, json}',
+  '    POST /api/fetch               {url, method, headers, body, maxBytes, json, ttl}',
   '                                  支持 GET/POST/PUT/DELETE/PATCH/HEAD，body 上限 16KB',
   '                                  user-agent 可透传（需固件 2.1.0+，旧固件会忽略）',
+  '                                  ttl=<秒> 开边缘缓存（默认 0 关，上限 86400）',
   '    GET  /api/me                  查这把 key 今天还剩多少额度',
   '',
   '  设备通道（固件用，需 TUNNEL_TOKEN）',
@@ -84,6 +86,14 @@ function bearer(request: Request): string {
 interface StoredAuth {
   salt: string;
   hash: string;
+  /**
+   * 面板里改过的用户名。老记录没有这个字段，会回落到 ADMIN_USER / admin。
+   *
+   * 为什么塞进 KV 而不是继续读 Secret：Worker 运行时没有写自己 Secret 的能力
+   * （Secret 只能由 wrangler / API 下发），所以「在面板里改用户名」这条路只能
+   * 自己存一份。ADMIN_USER 因此退化成「初始值」，和 ADMIN_TOKEN 的角色一样。
+   */
+  user?: string;
   at?: number;
 }
 
@@ -102,6 +112,16 @@ async function storedAuth(env: Env): Promise<StoredAuth | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * 当前生效的用户名：面板里改过的 > Secret 的 ADMIN_USER > 内置 admin。
+ * 和 passwordOk 一样是「KV 优先」，多两层回落是为了让老部署升级后
+ * 不改任何配置就能继续用原来的用户名登录。
+ */
+async function adminUser(env: Env): Promise<string> {
+  const stored = await storedAuth(env);
+  return (stored && stored.user) || env.ADMIN_USER || DEFAULT_ADMIN_USER;
 }
 
 async function passwordOk(pass: string, env: Env): Promise<boolean> {
@@ -128,7 +148,7 @@ async function sessionSecret(env: Env): Promise<string> {
  * 用户名也参与校验：Bearer 可以只带口令（脚本用），也可以带 "user:pass"。
  */
 async function adminOk(request: Request, env: Env): Promise<boolean> {
-  const user = env.ADMIN_USER || DEFAULT_ADMIN_USER;
+  const user = await adminUser(env);
 
   const bt = bearer(request);
   if (bt) {
@@ -172,7 +192,7 @@ function needToken(what: string): Response {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     if (request.method === 'OPTIONS') {
@@ -191,7 +211,7 @@ export default {
       if (!env.ADMIN_TOKEN) {
         return new Response(setupPage('ADMIN_TOKEN'), { status: 503, headers: HTML });
       }
-      const user = env.ADMIN_USER || DEFAULT_ADMIN_USER;
+      const user = await adminUser(env);
       let pass = '';
       let uname = '';
       try {
@@ -207,7 +227,7 @@ export default {
       const passOk = await passwordOk(pass, env);
       if (!userOk || !passOk) {
         return new Response(
-          loginPage(userOk ? '口令不对，再试一次' : '用户名不对，再试一次', user),
+          loginPage(userOk ? '口令不对，再试一次' : '用户名不对，再试一次'),
           { status: 401, headers: HTML }
         );
       }
@@ -229,12 +249,12 @@ export default {
         const hint = url.searchParams.has('token')
           ? '口令不能再放在网址里了（会留在访问日志和浏览器历史），请在下面输入框重新登录'
           : void 0;
-        return new Response(loginPage(hint, env.ADMIN_USER || DEFAULT_ADMIN_USER), {
+        return new Response(loginPage(hint), {
           status: 401,
           headers: HTML,
         });
       }
-      return new Response(adminPage(), { headers: HTML });
+      return new Response(adminPage(await adminUser(env)), { headers: HTML });
     }
 
     if (url.pathname.startsWith('/admin/api/')) {
@@ -243,25 +263,69 @@ export default {
         return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: JSONH });
       }
       const sub = url.pathname.slice('/admin/api'.length);
-      if (sub === '/password' && request.method === 'POST') {
-        const body = (await request.json().catch(() => ({}))) as { old?: string; new?: string };
+      // ── 面板账号：用户名和密码都能改（/password 保留为别名，老书签不坏）
+      //
+      // 原来的限制：用户名只来自 Secret ADMIN_USER，而 Worker 运行时改不了自己的
+      // Secret，所以面板上只能改密码。现在用户名也存进 KV（_admin/auth.user），
+      // Secret 退化成初始值，两者都能在这里改。
+      if ((sub === '/account' || sub === '/password') && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          old?: string;
+          new?: string;
+          pass?: string;
+          user?: string;
+        };
         const oldPass = String(body.old ?? '');
-        const newPass = String(body.new ?? '');
+        // /account 用 pass，/password 用 new，两个字段名都收
+        const newPass = String(body.pass ?? body.new ?? '');
+
         if (!(await passwordOk(oldPass, env))) {
           return new Response(JSON.stringify({ ok: false, error: 'bad_old' }), { status: 403, headers: JSONH });
         }
-        if (newPass.length < 8) {
+
+        const stored = await storedAuth(env);
+        const curUser = (stored && stored.user) || env.ADMIN_USER || DEFAULT_ADMIN_USER;
+        const nextUser = String(body.user ?? '').trim() || curUser;
+
+        // 用户名不是密码，不要求复杂度，但得挡住空格和会把 URL / 表单搞坏的字
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$/.test(nextUser)) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error: 'bad_user',
+              hint: '3–32 位，字母或数字开头，可用 . _ -',
+            }),
+            { status: 400, headers: JSONH }
+          );
+        }
+        if (newPass && newPass.length < 8) {
           return new Response(JSON.stringify({ ok: false, error: 'weak' }), { status: 400, headers: JSONH });
         }
         if (!env.FW_KV) {
           return new Response(JSON.stringify({ ok: false, error: 'no_kv' }), { status: 500, headers: JSONH });
         }
-        const salt = crypto.randomUUID().replace(/-/g, '');
-        await env.FW_KV.put(
-          '_admin/auth',
-          JSON.stringify({ salt, hash: await sha256Hex(`${salt}:${newPass}`), at: Date.now() })
-        );
-        return new Response(JSON.stringify({ ok: true }), { headers: JSONH });
+
+        // 没改密码就沿用原 salt/hash：无谓重算会让人白掉线一次。
+        // 但 KV 里还没有记录时（密码仍用 Secret 口令），先把当前口令固化下来 ——
+        // 否则这次只改用户名，之后新旧两套口令并存，很容易把自己关在门外。
+        let salt = stored ? stored.salt : '';
+        let hash = stored ? stored.hash : '';
+        if (newPass) {
+          salt = crypto.randomUUID().replace(/-/g, '');
+          hash = await sha256Hex(`${salt}:${newPass}`);
+        } else if (!stored) {
+          salt = crypto.randomUUID().replace(/-/g, '');
+          hash = await sha256Hex(`${salt}:${oldPass}`);
+        }
+
+        await env.FW_KV.put('_admin/auth', JSON.stringify({ salt, hash, user: nextUser, at: Date.now() }));
+
+        // 会话是「用户名 + 口令哈希」派生的，改完必须换一张票，
+        // 否则下一个请求就 401，用户会以为改失败了。
+        const sess = await deriveSession(nextUser, hash);
+        return new Response(JSON.stringify({ ok: true, user: nextUser }), {
+          headers: { ...JSONH, 'set-cookie': sessionCookie(sess, url) },
+        });
       }
       // 面板的密钥管理接口，内部对应 Manager 的 /clientkeys
       const target = sub === '/keys' || sub.startsWith('/keys/') ? '/clientkeys' + sub.slice(5) : sub;
@@ -317,7 +381,7 @@ export default {
 
     // ═══════════════ 对外抓取 API（给其他项目用） ═══════════════
     if (url.pathname === '/api/fetch' || url.pathname === '/api/me') {
-      return handleClientApi(request, url, env);
+      return handleClientApi(request, url, env, ctx);
     }
 
     // ═══════════════ 设备通道 ═══════════════
@@ -369,7 +433,12 @@ async function fetchClientKeys(env: Env): Promise<ClientKey[]> {
   }
 }
 
-async function handleClientApi(request: Request, url: URL, env: Env): Promise<Response> {
+async function handleClientApi(
+  request: Request,
+  url: URL,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
   const keys = await fetchClientKeys(env);
   if (!keys.length) {
     return new Response(
@@ -419,6 +488,8 @@ async function handleClientApi(request: Request, url: URL, env: Env): Promise<Re
     maxBytes?: number;
     timeoutMs?: number;
     json?: boolean;
+    /** 边缘缓存秒数。0 / 不传 = 不缓存（保持老行为） */
+    ttl?: number;
   }
   let payload: Payload = {};
 
@@ -427,6 +498,8 @@ async function handleClientApi(request: Request, url: URL, env: Env): Promise<Re
     if (url.searchParams.get('json')) payload.json = true;
     const mb = url.searchParams.get('maxBytes');
     if (mb) payload.maxBytes = Number(mb);
+    const tt = url.searchParams.get('ttl');
+    if (tt) payload.ttl = Number(tt);
   } else {
     try {
       payload = (await request.json()) as Payload;
@@ -538,6 +611,48 @@ async function handleClientApi(request: Request, url: URL, env: Env): Promise<Re
     }
   }
 
+  // ── 边缘缓存 ──────────────────────────────────────────────────────────
+  //
+  // 位置很关键：放在鉴权 / 配额 / host 白名单 / SSRF / method / body 全部校验
+  // 之后。缓存只能省「合法且公开」的请求，绝不能变成绕过限制的旁路。
+  //
+  // 命中缓存不消耗设备、不写 DO、不计入 key 的调用次数 —— 这是有意的：
+  // 配额的本意是「别把设备占满、别把免费额度刷爆」，而缓存命中两样都不占。
+  // 调用方从头里的 x-exit-cache 就能看出这次是 hit 还是回源。
+  const ttlWanted = Math.max(
+    0,
+    Math.min(86_400, Number(payload.ttl ?? url.searchParams.get('ttl') ?? 0) || 0)
+  );
+  const plan = await cachePlanFor({
+    origin: url.origin,
+    url: target.toString(),
+    method,
+    headers: payload.headers,
+    hasBody: Boolean(payload.body || payload.bodyB64),
+    json: Boolean(payload.json),
+    ttl: ttlWanted,
+  });
+
+  if (plan) {
+    const hit = await readCache(plan);
+    if (hit) {
+      const h = new Headers(hit.headers);
+      h.set('x-exit-cache', 'hit');
+      h.set('x-exit-key', key.name);
+      // 这次没真的走设备，沿用缓存的耗时会让调用方误判链路状况
+      h.delete('x-exit-ms');
+      return new Response(hit.body, { status: hit.status, headers: h });
+    }
+  }
+
+  /** 回源分支的统一出口：给调用方标记 miss，同时把副本异步丢进缓存 */
+  const finish = (resp: Response): Response => {
+    if (!plan || !ctx) return resp;
+    const { response, store } = prepareStore(plan, resp);
+    ctx.waitUntil(store);
+    return response;
+  };
+
   const relayArgs = {
     host: includePort ? `${target.hostname}:${target.port}` : target.hostname,
     path: target.pathname + target.search,
@@ -550,21 +665,35 @@ async function handleClientApi(request: Request, url: URL, env: Env): Promise<Re
     bodyB64: payload.bodyB64 || undefined,
   };
 
-  const callResp = await mgr.fetch(
-    new Request('https://manager.invalid/call', {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-client-key': key.name,
-      },
-      body: JSON.stringify({
-        tool: target.protocol === 'https:' ? 'https_fetch' : 'http_get',
-        args: relayArgs,
-        timeoutMs: payload.timeoutMs ?? 30_000,
-        clientKey: key.name,
-      }),
-    })
-  );
+  const callOnce = () =>
+    mgr.fetch(
+      new Request('https://manager.invalid/call', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-client-key': key.name,
+        },
+        body: JSON.stringify({
+          tool: target.protocol === 'https:' ? 'https_fetch' : 'http_get',
+          args: relayArgs,
+          timeoutMs: payload.timeoutMs ?? 30_000,
+          clientKey: key.name,
+        }),
+      })
+    );
+
+  let callResp = await callOnce();
+
+  // 设备恰好在「选中」和「下发」之间掉线时，Manager 会回 node_offline，
+  // Relay 会回 esp32_stale。这两种都是瞬时状态，换一台（或等下一拍心跳）
+  // 就能好，对调用方没必要暴露成一次失败 —— 重试一次，只重试「节点没了」这类。
+  // 用 clone() 嗅探：原 body 后面还要读，不能消费掉。
+  if (callResp.status === 503) {
+    const peek = await callResp.clone().text();
+    if (peek.includes('node_offline') || peek.includes('esp32_stale')) {
+      callResp = await callOnce();
+    }
+  }
 
   const raw = await callResp.text();
   let parsed: {
@@ -634,8 +763,9 @@ async function handleClientApi(request: Request, url: URL, env: Env): Promise<Re
   // json=1 时返回结构化结果，方便程序读取元信息；
   // 否则直接把内容吐回去 —— 这样 `curl` 拿到的就是网页本身，最省事。
   if (payload.json) {
-    return new Response(
-      JSON.stringify({
+    return finish(
+      new Response(
+        JSON.stringify({
         ok: true,
         status: parsed.meta?.status ?? null,
         bytes: bytes.length,
@@ -649,7 +779,8 @@ async function handleClientApi(request: Request, url: URL, env: Env): Promise<Re
         // 顺手给一份文本，小响应时省得调用方再解码
         text: bytes.length && bytes.length <= 262144 ? new TextDecoder().decode(bytes) : null,
       }),
-      { headers: { ...JSONH, ...metaHeaders } }
+        { headers: { ...JSONH, ...metaHeaders } }
+      )
     );
   }
 
@@ -663,13 +794,15 @@ async function handleClientApi(request: Request, url: URL, env: Env): Promise<Re
   // 204/205/304 不允许带 body，强行带会让 Response 构造抛错
   const noBody = status === 204 || status === 205 || status === 304;
 
-  return new Response(noBody ? null : bytes, {
-    status,
-    headers: {
-      ...metaHeaders,
-      'x-exit-status': String(status),
-      'content-type': 'application/octet-stream',
-      'cache-control': 'no-store',
-    },
-  });
+  return finish(
+    new Response(noBody ? null : bytes, {
+      status,
+      headers: {
+        ...metaHeaders,
+        'x-exit-status': String(status),
+        'content-type': 'application/octet-stream',
+        'cache-control': 'no-store',
+      },
+    })
+  );
 }

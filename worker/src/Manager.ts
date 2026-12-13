@@ -56,7 +56,21 @@ export interface NodeEntry {
   fw?: string;
   /** 设备自报支持的工具；面板据此禁用不支持的按钮，而不是等调用失败 */
   tools: string[];
+  /** 设备自报的局域网地址（WiFi.localIP），只在同一个内网里有意义 */
   ip?: string;
+  /**
+   * 设备的公网出口地址。不是设备自报的 —— 设备不知道自己出去是什么 IP，
+   * 由 Relay 在 WebSocket 升级时从 CF 注入的 cf-connecting-ip 取下来带过来。
+   * 家庭宽带重播号后会变，所以每次重连/心跳都刷新，并记下采集时刻。
+   */
+  pubIp?: string;
+  /** pubIp 的采集时刻（IP 变了才更新这个时间） */
+  pubIpAt?: number;
+  /** 出口运营商（CF 的 asOrganization），用来判断是家宽还是机房/移动网络 */
+  asOrg?: string;
+  asn?: number;
+  /** 粗粒度归属地（国家 省 城市），只用于面板上认机器 */
+  geo?: string;
   /** 设备上报的并发上限（固件按自身 heap 预算给出） */
   capacity: number;
   firstSeen: number;
@@ -105,6 +119,16 @@ export const HEARTBEAT_TTL_MS = 50_000;
  */
 const RESURRECT_GRACE_MS = 30_000;
 const DEFAULT_CAPACITY = 2;
+/**
+ * 节点记录保留时长。超过这个时间没心跳就从 nodes 表里删掉。
+ *
+ * 为什么必须删：节点表只进不出的话，一台死掉几周的设备会永远留在表里参与调度。
+ * 2026-11-24 实测到的 503 就是这么来的 —— DO 冷启动后恢复宽限期把「离线 17 天」
+ * 的节点也当成在线，pickNode 又按 lastSeen 最旧优先，请求正好派给它。
+ *
+ * 删掉的是「记录」，不是「授权」：准入名单（allow）单独存，设备回来照样免批准。
+ */
+const NODE_PRUNE_MS = 3_600_000;
 
 /** 当天的调用统计。持久化，避免 DO 回收后「今日干了 N 件」凭空归零 */
 interface DayStats {
@@ -164,6 +188,16 @@ export class Manager {
    * 换来的是改完立即生效，不用重新 put secret、不用重部署。
    */
   private clientKeys: ClientKey[] = [];
+  /**
+   * 已批准接入的 nodeId 名单。
+   *
+   * 为什么不复用 nodes 表里的 state：nodes 会被超时清理（见 NODE_PRUNE_MS），
+   * 清掉后设备再上线不能要求人重新批准一次。名单和「当前在线记录」是两件事，
+   * 分开存，清理节点记录不影响授权。
+   */
+  private allowList = new Set<string>();
+  /** 上次清理僵尸节点的时刻，避免每跳心跳都扫一遍表 */
+  private lastPruneAt = 0;
 
   private ctx: DurableObjectState;
   private env: Env;
@@ -204,8 +238,21 @@ export class Manager {
       }
       this.refreshKeyLimits();
 
+      // 准入名单：storage 为准。第一次跑（或老版本升级上来）用现有节点做种子，
+      // 否则升级瞬间线上在跑的设备会全变成 pending，出口立刻不可用。
+      const savedAllow = await this.ctx.storage.get<string[]>('allow');
+      if (Array.isArray(savedAllow)) {
+        this.allowList = new Set(savedAllow.filter((x) => typeof x === 'string'));
+      } else {
+        this.allowList = new Set(this.nodes.keys());
+        if (this.allowList.size) await this.ctx.storage.put('allow', [...this.allowList]);
+      }
+
       // 恢复出来的节点若 lastSeen 已过期，先别判死：设备多半活着，
-      // 只是 DO 在两次心跳之间被回收了。记下唤醒时刻，宽限期内仍算在线。
+      // 只是 DO 在两次心跳之间被回收了。记下唤醒时刻，宽限期内多给 30s。
+      //
+      // ⚠️ 宽限只放宽「判定阈值」，不能绕过 lastSeen 本身：否则离线上周的
+      // 节点也会被这 30s 救活，调度打过去必然 503（2026-11-24 实测）。
       this.revivedAt = [...this.nodes.values()].some((n) => Date.now() - n.lastSeen > HEARTBEAT_TTL_MS)
         ? Date.now()
         : 0;
@@ -216,6 +263,31 @@ export class Manager {
     const obj: Record<string, NodeEntry> = {};
     for (const [k, v] of this.nodes) obj[k] = v;
     await this.ctx.storage.put('nodes', obj);
+  }
+
+  /**
+   * 清掉长时间没有心跳的节点记录。
+   *
+   * 只删记录，不动 allowList —— 设备回来重新 hello 依然免批准，
+   * 删掉的只是「它曾经在线」这条展示用数据。
+   * 返回是否真的删了东西，调用方据此决定要不要立刻落盘。
+   */
+  private pruneStale(now = Date.now()): boolean {
+    if (now - this.lastPruneAt < 600_000) return false;
+    this.lastPruneAt = now;
+    let changed = false;
+    for (const [id, n] of [...this.nodes]) {
+      if (now - n.lastSeen > NODE_PRUNE_MS) {
+        this.nodes.delete(id);
+        this.series.delete(id);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  private async persistAllow() {
+    await this.ctx.storage.put('allow', [...this.allowList]);
   }
 
   private async persistQuota() {
@@ -378,12 +450,17 @@ export class Manager {
 
   /** 读路径判离线：不依赖 alarm，不会有"闹钟没响导致永远在线"的坑 */
   private isOnline(n: NodeEntry, now = Date.now()): boolean {
-    if (now - n.lastSeen <= HEARTBEAT_TTL_MS) return true;
-    // 刚从 storage 恢复出来的那一下：lastSeen 还停在最后一次落盘的时刻，
-    // 不代表设备死了，只代表 DO 在两次心跳之间睡了一觉。
-    // 宽限期内仍算在线，等下一轮心跳把 lastSeen 补上；真死了也还有
-    // Relay 的 stale 判定兜着，不会让人白等。
-    return this.revivedAt > 0 && now - this.revivedAt <= RESURRECT_GRACE_MS;
+    // DO 刚恢复时多给 30s，但只把「阈值」放宽，不绕过 lastSeen 本身：
+    // 离线几天甚至几周的节点，靠这 30s 也救不回来 —— 它必须一直判离线，
+    // 不然调度就会把请求派给一台早就拔电的板子，调用方拿到 503 node_offline。
+    const grace =
+      this.revivedAt > 0 && now - this.revivedAt <= RESURRECT_GRACE_MS ? RESURRECT_GRACE_MS : 0;
+    return now - n.lastSeen <= HEARTBEAT_TTL_MS + grace;
+  }
+
+  /** 准入状态唯一真相是 allowList；节点记录里的任何字段都不参与判定 */
+  private stateOf(n: NodeEntry): 'pending' | 'allowed' {
+    return this.allowList.has(n.nodeId) ? 'allowed' : 'pending';
   }
 
   private view(n: NodeEntry) {
@@ -393,6 +470,7 @@ export class Manager {
     return {
       ...n,
       online,
+      state: this.stateOf(n),
       /** 距上次心跳的秒数，离线时面板直接展示这个比展示时间戳更有用 */
       silentFor: Math.round((now - n.lastSeen) / 1000),
       uptime: n.uptime,
@@ -401,10 +479,14 @@ export class Manager {
     };
   }
 
-  private pickNode(tool: string): NodeEntry | null {
+  private pickNode(tool: string, tunnel?: string): NodeEntry | null {
     const now = Date.now();
     const alive = [...this.nodes.values()].filter(
-      (n) => this.isOnline(n, now) && (n.tools.length === 0 || n.tools.includes(tool))
+      (n) =>
+        this.isOnline(n, now) &&
+        this.stateOf(n) === 'allowed' &&
+        (!tunnel || n.tunnel === tunnel) &&
+        (n.tools.length === 0 || n.tools.includes(tool))
     );
     if (!alive.length) return null;
     // 最闲优先；同负载按 lastSeen 轮转，避免总压同一台
@@ -458,6 +540,24 @@ export class Manager {
     return true;
   }
 
+  /**
+   * 断开设备的 WS，让它自己重连。
+   *
+   * 不在这条请求里等它回来：固件重连要 5~15 秒，等就是白占一个请求。
+   * 连上后会走 hello，lastSeen 和公网 IP 都是那时候刷新的。
+   */
+  private async kickNode(n: NodeEntry): Promise<boolean> {
+    const stub = this.env.Relay.get(this.env.Relay.idFromName(n.tunnel));
+    const res = await stub.fetch(
+      new Request(
+        `https://relay.invalid/_kick?tunnel=${encodeURIComponent(n.tunnel)}&node=${encodeURIComponent(n.nodeId)}`,
+        { method: 'POST', headers: { 'x-internal': this.env.TUNNEL_TOKEN ?? '' } }
+      )
+    );
+    const j = (await res.json().catch(() => ({}))) as { ok?: boolean; kicked?: number };
+    return !!j.ok && (j.kicked ?? 0) > 0;
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
@@ -507,6 +607,17 @@ export class Manager {
         fw: b.fw,
         tools: Array.isArray(b.tools) ? b.tools : [],
         ip: b.ip,
+        // 公网 IP 由 Relay 从连接上取，可能这一拍拿不到（旧 Relay 或本地 dev），
+        // 拿不到就沿用上次的值，不要把已有的信息抹掉。
+        pubIp: b.pubIp || prev?.pubIp,
+        pubIpAt: b.pubIp
+          ? b.pubIp !== prev?.pubIp
+            ? now
+            : (prev?.pubIpAt ?? now)
+          : prev?.pubIpAt,
+        asOrg: b.asOrg || prev?.asOrg,
+        asn: typeof b.asn === 'number' ? b.asn : prev?.asn,
+        geo: b.geo || prev?.geo,
         capacity: typeof b.capacity === 'number' && b.capacity > 0 ? b.capacity : DEFAULT_CAPACITY,
         firstSeen: prev?.firstSeen ?? now,
         lastSeen: now,
@@ -531,10 +642,23 @@ export class Manager {
         up?: number;
         conns?: number;
         fw?: string;
+        /** 由 Relay 附带的连接信息，见 /hello 里的说明 */
+        pubIp?: string;
+        asOrg?: string;
+        asn?: number;
+        geo?: string;
       };
       const n = b.nodeId ? this.nodes.get(b.nodeId) : undefined;
       if (!n) return new Response('{"error":"unknown node"}', { status: 404, headers: JSON_HEADERS });
       n.lastSeen = Date.now();
+      // 公网 IP 只在变了的时候刷新时刻，否则「多久前采集」会永远显示 0 秒
+      if (b.pubIp && b.pubIp !== n.pubIp) {
+        n.pubIp = b.pubIp;
+        n.pubIpAt = n.lastSeen;
+      }
+      if (b.asOrg) n.asOrg = b.asOrg;
+      if (typeof b.asn === 'number') n.asn = b.asn;
+      if (b.geo) n.geo = b.geo;
       if (typeof b.heap === 'number') n.heap = b.heap;
       if (typeof b.rssi === 'number') n.rssi = b.rssi;
       if (typeof b.up === 'number') n.uptime = b.up;
@@ -545,6 +669,8 @@ export class Manager {
       if (typeof b.rssi === 'number') push(s.rssi, b.rssi);
       // 收到心跳 = 已经确认这个实例活着且是热的，恢复宽限不再需要
       this.revivedAt = 0;
+      // 顺手清理僵尸节点（10 分钟节流；和下面这次 persist 共用一次写，不额外计费）
+      this.pruneStale();
       // 落盘 lastSeen。这一步是「不再假离线」的唯一保证：
       // 不写的话，驱逐后恢复出的 lastSeen 会退回上一次 hello（可能是几十分钟前）。
       await this.persist();
@@ -555,7 +681,9 @@ export class Manager {
     if (url.pathname === '/ota' && request.method === 'POST') {
       const b = (await request.json().catch(() => ({}))) as { force?: boolean };
       const now = Date.now();
-      const targets = [...this.nodes.values()].filter((n) => this.isOnline(n, now));
+      const targets = [...this.nodes.values()].filter(
+        (n) => this.isOnline(n, now) && this.stateOf(n) === 'allowed'
+      );
       if (!targets.length) {
         return new Response(JSON.stringify({ ok: false, error: 'no_online_node' }), {
           status: 503,
@@ -581,6 +709,36 @@ export class Manager {
       });
     }
 
+    // ── 让设备断开重连（面板「重连」按钮，走 /admin/api/reconnect 转发过来）
+    if (url.pathname === '/reconnect' && request.method === 'POST') {
+      const b = (await request.json().catch(() => ({}))) as { nodeId?: string };
+      const now = Date.now();
+      const targets = [...this.nodes.values()].filter(
+        (n) => (!b.nodeId || n.nodeId === b.nodeId) && this.stateOf(n) === 'allowed' && this.isOnline(n, now)
+      );
+      if (!targets.length) {
+        return new Response(JSON.stringify({ ok: false, error: 'no_online_node' }), {
+          status: 503,
+          headers: JSON_HEADERS,
+        });
+      }
+      const results: Array<{ nodeId: string; ok: boolean; err?: string }> = [];
+      for (const n of targets) {
+        try {
+          results.push({ nodeId: n.nodeId, ok: await this.kickNode(n) });
+        } catch (e) {
+          results.push({
+            nodeId: n.nodeId,
+            ok: false,
+            err: e instanceof Error ? e.message : String(e),
+          });
+        }
+      }
+      return new Response(JSON.stringify({ ok: results.some((r) => r.ok), results }), {
+        headers: JSON_HEADERS,
+      });
+    }
+
     // ── 下发一次工具调用
     if (url.pathname === '/call' && request.method === 'POST') {
       const b = (await request.json()) as {
@@ -588,6 +746,8 @@ export class Manager {
         tool?: string;
         args?: Record<string, unknown>;
         timeoutMs?: number;
+        /** 只在这个 tunnel 内选节点；不传则全表选（当前只有 exit 一个，行为不变） */
+        tunnel?: string;
         /** 由哪把客户端 key 发起（/api/fetch 路径才有），用于配额与审计 */
         clientKey?: string;
       };
@@ -607,20 +767,32 @@ export class Manager {
         }
       }
 
-      const node = b.nodeId ? this.nodes.get(b.nodeId) : this.pickNode(tool);
+      const node = b.nodeId ? this.nodes.get(b.nodeId) : this.pickNode(tool, b.tunnel);
       if (!node) {
         // pickNode 已经把「在线但没有一台支持这个工具」也归到 null 上了，
         // 但这两个原因对排查的含义完全不同：前者是「设备不支持」，后者是「设备忙/离线」。
         // 混在一起回 no_available_node 会让人去查在线状态，其实该去查工具表。
         const now = Date.now();
-        const online = [...this.nodes.values()].filter((n) => this.isOnline(n, now));
-        if (online.length && !online.some((n) => n.tools.length === 0 || n.tools.includes(tool))) {
+        const alive = [...this.nodes.values()].filter((n) => this.isOnline(n, now));
+        const approved = alive.filter((n) => this.stateOf(n) === 'allowed');
+        // 在线但一台都没批准：这不是故障，是等人点一下，所以要单独回
+        if (!approved.length && alive.length) {
+          return new Response(
+            JSON.stringify({
+              error: 'no_approved_node',
+              detail: '设备在线但未获批准，去面板「技术细节」里批准',
+              pending: alive.map((n) => n.nodeId),
+            }),
+            { status: 503, headers: JSON_HEADERS }
+          );
+        }
+        if (approved.length && !approved.some((n) => n.tools.length === 0 || n.tools.includes(tool))) {
           return new Response(
             JSON.stringify({
               error: 'tool_not_supported',
               tool,
-              onlineNodes: online.map((n) => n.nodeId),
-              offeredTools: [...new Set(online.flatMap((n) => n.tools))],
+              onlineNodes: approved.map((n) => n.nodeId),
+              offeredTools: [...new Set(approved.flatMap((n) => n.tools))],
             }),
             { status: 400, headers: JSON_HEADERS }
           );
@@ -632,6 +804,12 @@ export class Manager {
       }
       if (!this.isOnline(node)) {
         return new Response(JSON.stringify({ error: 'node_offline', nodeId: node.nodeId }), {
+          status: 503,
+          headers: JSON_HEADERS,
+        });
+      }
+      if (this.stateOf(node) === 'pending') {
+        return new Response(JSON.stringify({ error: 'node_pending', nodeId: node.nodeId }), {
           status: 503,
           headers: JSON_HEADERS,
         });
@@ -748,7 +926,10 @@ export class Manager {
       const now = Date.now();
       this.rollover();
       const list = [...this.nodes.values()].map((n) => this.view(n));
-      const online = list.filter((n) => n.online);
+      // 只有「在线且已批准」的才算进可用池子，否则面板上的"在线 N 台"会
+      // 把还没批准的新设备也算进去，跟实际能接活的数量对不上。
+      const online = list.filter((n) => n.online && n.state === 'allowed');
+      const pending = list.filter((n) => n.state === 'pending');
       // 「今天」的统计来自持久化的 dayStats，而不是从 tasks 明细里数。
       // tasks 是内存数组，DO 一回收就没了 —— 之前面板上「今日 0 件」就是这么来的。
       const ds = this.statsOf();
@@ -776,6 +957,7 @@ export class Manager {
           stats: {
             nodesTotal: list.length,
             nodesOnline: online.length,
+            nodesPending: pending.length,
             totalConn: list.reduce((a, n) => a + (n.online ? n.conns ?? 0 : 0), 0),
             todayCalls: ds.calls,
             todayOk: ds.ok,
@@ -803,6 +985,36 @@ export class Manager {
       return new Response(JSON.stringify([...this.nodes.values()].map((n) => this.view(n))), {
         headers: JSON_HEADERS,
       });
+    }
+
+    // ── 节点准入：新设备先 pending（可见但不可调度），面板点批准才进池子
+    //
+    // 为什么需要这一步：设备侧只有一个共享 TUNNEL_TOKEN，谁拿到固件里的这串
+    // 就能冒充节点接进来。准入名单是唯一能挡住「拿到 token 但没有被批准」的门。
+    const nodeAct = url.pathname.match(/^\/nodes\/([^/]+)\/(approve|revoke)$/);
+    if (nodeAct && request.method === 'POST') {
+      const id = decodeURIComponent(nodeAct[1]);
+      if (nodeAct[2] === 'approve') this.allowList.add(id);
+      else this.allowList.delete(id);
+      await this.persistAllow();
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          nodeId: id,
+          state: this.allowList.has(id) ? 'allowed' : 'pending',
+        }),
+        { headers: JSON_HEADERS }
+      );
+    }
+
+    // 删节点记录（清理列表用）。不动授权：设备回来照样是 allowed。
+    // 要「踢掉某台」请用上面的 revoke，两者语义不同，别混。
+    if (url.pathname.startsWith('/nodes/') && request.method === 'DELETE') {
+      const id = decodeURIComponent(url.pathname.slice('/nodes/'.length));
+      const had = this.nodes.delete(id);
+      this.series.delete(id);
+      if (had) await this.persist();
+      return new Response(JSON.stringify({ ok: had, nodeId: id }), { headers: JSON_HEADERS });
     }
 
     if (url.pathname === '/ping') {

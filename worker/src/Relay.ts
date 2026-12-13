@@ -21,11 +21,47 @@ interface Attachment {
    * 而 attachment 跟着 WebSocket 一起活下来。
    */
   lastMsgAt?: number;
+  /**
+   * 这条连接的公网出口 IP。设备自己报不了 —— 它只知道内网地址，
+   * 出去是什么 IP 只有对面的边缘节点知道，所以升级 WS 时从
+   * cf-connecting-ip 取下来，跟着 WebSocket 一起活到下次重连。
+   */
+  pubIp?: string;
+  asOrg?: string;
+  asn?: number;
+  geo?: string;
 }
 
 interface Env {
   TUNNEL_TOKEN?: string;
   Manager: DurableObjectNamespace;
+}
+
+/**
+ * 从 WS 升级请求里取对端身份。
+ *
+ * 设备报的 ip 是 WiFi.localIP()，也就是「192.168.x.x」这种内网地址，只在同一个
+ * 路由器里能通。它自己出去是什么公网 IP，它查不到（要额外发一次 HTTP 请求，
+ * 板子上多一次 TLS 握手不值），但边缘节点看得到：cf-connecting-ip 就是这条
+ * TCP 连接的真实来源地址。request.cf 里还带着 ASN 和归属地，顺手一起存下来，
+ * 面板上就能看出这是家宽、手机热点还是机房。
+ *
+ * 本地 wrangler dev 没有这些头，全部返回 undefined，面板显示「—」，不报错。
+ */
+function peerOf(request: Request): { pubIp?: string; asOrg?: string; asn?: number; geo?: string } {
+  const ip = (request.headers.get('cf-connecting-ip') ?? '').trim();
+  const cf = (
+    request as unknown as {
+      cf?: { asn?: number; asOrganization?: string; country?: string; region?: string; city?: string };
+    }
+  ).cf;
+  const geo = cf ? [cf.country, cf.region, cf.city].filter(Boolean).join(' ') : '';
+  return {
+    pubIp: ip || undefined,
+    asOrg: cf?.asOrganization || undefined,
+    asn: typeof cf?.asn === 'number' ? cf.asn : undefined,
+    geo: geo || undefined,
+  };
 }
 
 /** 一次工具调用的等待态：收 DATA 块，等 result 消息 */
@@ -417,6 +453,33 @@ refresh(); setInterval(refresh, 5000);
       return new Response(JSON.stringify({ ok: true }), { headers: JSON_HEADERS });
     }
 
+    // 内部路由：断开设备的 WS，逼它重连。
+    // 用途：路由器重播号换了公网 IP、或者某台连接半死但心跳还在。
+    // 断开会走固件自己的重连逻辑，重连时这里会重新采一次对端信息
+    // （新的公网 IP 就是那时候更新的），不需要拔电。
+    if (url.pathname === '/_kick') {
+      const key = this.env.TUNNEL_TOKEN ?? '';
+      if ((request.headers.get('x-internal') ?? '') !== key) {
+        return new Response(JSON.stringify({ ok: false, err: 'internal only' }), {
+          status: 403,
+          headers: JSON_HEADERS,
+        });
+      }
+      const want = url.searchParams.get('node') ?? '';
+      let kicked = 0;
+      for (const ws of this.ctx.getWebSockets('esp32')) {
+        const a = ws.deserializeAttachment() as Attachment | undefined;
+        if (want && a?.nodeId !== want) continue;
+        try {
+          ws.close(1012, 'reconnect requested');
+          kicked++;
+        } catch {
+          /* 已经关掉的连接不算失败 */
+        }
+      }
+      return new Response(JSON.stringify({ ok: true, kicked }), { headers: JSON_HEADERS });
+    }
+
     if (!this.authorized(request, url)) {
       return new Response('unauthorized', { status: 401 });
     }
@@ -477,7 +540,12 @@ refresh(); setInterval(refresh, 5000);
     // 无限循环，两台都表现为「连上 7 秒就断、每 14 秒重连一次」。
     // 僵尸连接的清理改在 hello 里做 —— 那时才知道 nodeId，能只踢「同一个 nodeId 的旧连接」。
     this.ctx.acceptWebSocket(server, [role]);
-    server.serializeAttachment({ role, channels: [], tunnel: this.tunnelOf(url) } as Attachment);
+    server.serializeAttachment({
+      role,
+      channels: [],
+      tunnel: this.tunnelOf(url),
+      ...peerOf(request),
+    } as Attachment);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -499,6 +567,11 @@ refresh(); setInterval(refresh, 5000);
         tunnel: att.tunnel ?? 'wol',
         nodeId: msg.node,
         lastMsgAt: Date.now(), // 别丢掉，否则下一次 /_call 会误判成 stale
+        // 对端身份是在升级时采的，这里重建 attachment 必须原样带过去
+        pubIp: att.pubIp,
+        asOrg: att.asOrg,
+        asn: att.asn,
+        geo: att.geo,
       } as Attachment);
       // 同一 nodeId 重连时清掉旧连接（掉电/断网没有 FIN，僵尸连接会越积越多，
       // 转发挑中死连接就全丢包）。只踢 nodeId 相同的 —— 别的节点必须留着。
@@ -527,6 +600,10 @@ refresh(); setInterval(refresh, 5000);
         heap: msg.heap,
         rssi: msg.rssi,
         ip: msg.ip,
+        pubIp: att.pubIp,
+        asOrg: att.asOrg,
+        asn: att.asn,
+        geo: att.geo,
       });
       return;
     }
@@ -540,6 +617,11 @@ refresh(); setInterval(refresh, 5000);
         up: msg.up,
         conns: msg.conns,
         fw: msg.fw,
+        // 心跳也带一次，这样升级部署后已连着的设备不用等重连就能补上公网 IP
+        pubIp: att.pubIp,
+        asOrg: att.asOrg,
+        asn: att.asn,
+        geo: att.geo,
       });
       return;
     }

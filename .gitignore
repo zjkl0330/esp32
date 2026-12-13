@@ -4,3 +4,5 @@ dist/
 .env
 .wrangler/
 tunnels.json
+# worker 打包产物，测试用 esbuild 现打，不进仓库
+test/.build/
