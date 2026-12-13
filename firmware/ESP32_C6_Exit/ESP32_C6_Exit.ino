@@ -119,7 +119,11 @@ uint8_t TARGET_MAC[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
   // 必须与 Worker 上 `wrangler secret put TUNNEL_TOKEN` 的值一致。
   // 留空也能连，但 Worker 会回 401 —— 这是有意的 fail-closed，
   // 不会因为"没配"就静默放行。
-  const char*    WS_TOKEN = "15317dcacf468cf073c0baf6a909a60ac2ddd73e6032ee81";
+  //
+  // 绝对不要把真实值提交进仓库：这是公开仓库，token 一进 Git 历史就等于公开，
+  // 谁都能冒充设备连上 /ws/exit/esp32，或者下载 /fw/* 的固件。
+  // 本地编译时改成自己的值，提交前搜一遍 YOUR_ 确认没有漏。
+  const char*    WS_TOKEN = "YOUR_TUNNEL_TOKEN";
   const char*    WS_PATH  = "/ws/exit/esp32";
 #endif
 
